@@ -4,6 +4,8 @@ import Carbon
 import MurmurCore
 
 @MainActor final class DictationController {
+    enum StopReason { case holdRelease, toggle, handsFreeSilence, limitOrInterruption }
+
     let indicator: Indicator
     lazy var presentation = AppPresentation(onFailure: { [weak self] in
         self?.status?("macOS could not update Keydown’s Dock presence.")
@@ -138,7 +140,7 @@ import MurmurCore
                 self.start(triggerUptime: self.hotkeys.lastTriggerUptime, fromHold: true)
             } else {
                 if let owned = self.holdSession, owned == self.sessions.id {
-                    self.finish(releasedHold: true, through: AVAudioTime.hostTime(forSeconds: self.hotkeys.lastTriggerUptime))
+                    self.finish(.holdRelease, through: AVAudioTime.hostTime(forSeconds: self.hotkeys.lastTriggerUptime))
                 }
             }
         }
@@ -259,7 +261,7 @@ import MurmurCore
             }
         }
     }
-    func toggle(triggerUptime: Double? = nil) { intent = UUID(); if [.starting, .listening].contains(sessions.phase) { finish() } else { start(triggerUptime: triggerUptime) } }
+    func toggle(triggerUptime: Double? = nil) { intent = UUID(); if [.starting, .listening].contains(sessions.phase) { finish(.toggle) } else { start(triggerUptime: triggerUptime) } }
     private func primeHold() {
         guard !ephemeral, sessions.canStart, validationTask == nil, !isSuspended, !preparingToQuit,
               !hasFocusedLocalDialog else { return }
@@ -357,7 +359,7 @@ import MurmurCore
                 captureRequested = true
                 if let released = pendingHoldRelease {
                     pendingHoldRelease = nil
-                    finish(releasedHold: true, through: released)
+                    finish(.holdRelease, through: released)
                     return
                 }
                 let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
@@ -381,15 +383,18 @@ import MurmurCore
                                 self.announce(signal.message)
                             }
                         }
+                        let elapsed = now - self.began
                         if RecordingPolicy.shouldFinish(
-                            duration: ProcessInfo.processInfo.systemUptime - self.began,
+                            duration: elapsed,
                             silence: meter.speechSilence,
                             heardSpeech: meter.heardSpeech,
                             handsFree: self.preferences.handsFree,
                             silenceLimit: self.preferences.silenceSeconds,
                             maximum: maximum,
                             holdToTalk: self.holdSession == self.sessions.id
-                        ) { self.finish() }
+                        ) {
+                            self.finish(elapsed >= max(1, maximum) ? .limitOrInterruption : .handsFreeSilence)
+                        }
                     }
                 }
                 self.timer = timer
@@ -423,9 +428,9 @@ import MurmurCore
             }
         }
     }
-    func finish(releasedHold: Bool = false, through cutoff: UInt64 = mach_absolute_time()) {
+    func finish(_ stopReason: StopReason = .limitOrInterruption, through cutoff: UInt64 = mach_absolute_time()) {
         guard !isSuspended, [.starting, .listening].contains(sessions.phase), let identity = sessions.id else { return }
-        if !captureRequested && releasedHold {
+        if !captureRequested && stopReason == .holdRelease {
             pendingHoldRelease = cutoff
             microphone.markRelease(through: cutoff)
             return
@@ -482,8 +487,7 @@ import MurmurCore
                 let raw = result.text
                 if reviewIfUncertain(evidence: evidence, raw: raw, identity: identity, application: app,
                                      duration: duration, frames: capture.frames, practice: practice, editing: editing,
-                                     held: held, releasedHold: releasedHold,
-                                     pasteUncertainOnHoldRelease: prefs.pasteUncertainOnHoldRelease) { return }
+                                     held: held, stop: stopReason) { return }
                 let cleaned: String
                 if editing {
                     let resources = Bundle.main.resourceURL!
@@ -574,17 +578,17 @@ import MurmurCore
     }
 
     func reviewIfUncertain(evidence: SpeechEvidence, raw: String, identity: UUID, application: String, duration: Double, frames: [AudioFrame], practice: Bool, editing: Bool, held: Bool = false,
-                           releasedHold: Bool = false, pasteUncertainOnHoldRelease: Bool = false) -> Bool {
+                           stop: StopReason = .limitOrInterruption) -> Bool {
         speechDiagnostic = evidence.diagnostic(held: held && !editing)
         let eligible = held && !editing ? evidence.allowsHeldDictationDelivery : evidence.allowsAutomaticDelivery
         if eligible { return false }
-        if held && releasedHold && !editing && !practice {
-            if let reason = evidence.releaseReason(text: raw, frames: frames) {
+        if stop != .limitOrInterruption && !editing && !practice {
+            if held, stop == .holdRelease, let reason = evidence.releaseReason(text: raw, frames: frames) {
                 speechDiagnostic["reason"] = reason
                 return false
             }
-            if pasteUncertainOnHoldRelease && evidence.allowsUncertainShortRelease {
-                speechDiagnostic["reason"] = "accepted_on_hold_release"
+            if evidence.supportsOrdinaryDictation(frames: frames) {
+                speechDiagnostic["reason"] = "speech_supported_dictation"
                 return false
             }
         }

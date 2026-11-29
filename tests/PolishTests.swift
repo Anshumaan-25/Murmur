@@ -3,7 +3,19 @@ import MurmurCore
 
 func polishProtocolChecks() async {
     // Exercise the real local classifier using synthetic PCM, without a microphone.
-    let silentEvidence = await SoundSpeechMonitor.assess(AudioTools.frames(Array(repeating: 0, count: 32_000)))
+    let silentFrames = AudioTools.frames(Array(repeating: 0, count: 32_000))
+    let silentEvidence = await SoundSpeechMonitor.assess(silentFrames)
+    expect(!silentEvidence.supportsOrdinaryDictation(frames: silentFrames), "silent holds cannot deliver hallucinated text")
+    var seed: UInt32 = 1
+    let roomNoise = AudioTools.frames((0..<64_000).map { _ in
+        seed = 1664525 &* seed &+ 1013904223
+        return (Float(seed) / Float(UInt32.max) - 0.5) * 0.003
+    })
+    for gain: Float in [0.1, 1, 10] {
+        let frames = roomNoise.map { frame in AudioFrame(frame.samples.map { $0 * gain }) }
+        let noiseEvidence = await SoundSpeechMonitor.assess(frames)
+        expect(!noiseEvidence.supportsOrdinaryDictation(frames: frames), "steady noise cannot authorize ordinary dictation at gain \(gain)")
+    }
     expect(!silentEvidence.heardSpeech && !silentEvidence.allowsAutomaticDelivery, "digital silence cannot authorize delivery through the classifier")
     let monitor = SoundSpeechMonitor()
     monitor.append(Array(repeating: 0.01, count: 32_001))
@@ -62,11 +74,11 @@ func polishTextChecks() {
     var mediaDisabled = Preferences(); mediaDisabled.pauseMedia = false
     let mediaRoundTrip = try? JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(mediaDisabled))
     expect(mediaRoundTrip?.pauseMedia == false, "media pause opt out survives saving")
-    expect(mediaDefaults?.pasteUncertainOnHoldRelease == false, "direct held delivery is opt-in")
-    var direct = Preferences()
-    direct.pasteUncertainOnHoldRelease = true
-    let directRoundTrip = try? JSONDecoder().decode(Preferences.self, from: JSONEncoder().encode(direct))
-    expect(directRoundTrip?.pasteUncertainOnHoldRelease == true, "direct held delivery preference survives saving")
+    for legacy in ["true", "false"] {
+        let data = Data("{\"pasteUncertainOnHoldRelease\":\(legacy),\"pauseMedia\":false}".utf8)
+        expect((try? JSONDecoder().decode(Preferences.self, from: data))?.pauseMedia == false,
+               "retired uncertain-hold flag preserves existing preferences")
+    }
 
     expect(SpeechEvidence().deliveryBlock(held: false) == "incomplete", "uncompleted speech diagnostic names incomplete analysis")
     var failedDiagnostic = SpeechEvidence(); failedDiagnostic.fail()

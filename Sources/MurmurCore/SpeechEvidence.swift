@@ -18,10 +18,42 @@ public struct SpeechEvidence: Sendable {
     private var windows: [Window] = []
     public init() {}
     public var completedSuccessfully: Bool { completed && !failed }
-    // Even explicit opt-in needs a positive classifier window. A completed
-    // analysis of non-speech cannot authorize insertion of a decoder guess.
-    public var allowsUncertainShortRelease: Bool {
-        completedSuccessfully && duration <= 3 && heardSpeech
+    /// Secondary path for finished ordinary dictation. Look for speech in the
+    /// entire take and account for noise separately from verified quiet pauses.
+    public func supportsOrdinaryDictation(frames: [AudioFrame]) -> Bool {
+        guard completedSuccessfully else { return false }
+        var endOfSpeech = 0.0
+        var speech = 0.0
+        var noise = 0.0
+        var quietGap = true
+        var previousWasSpeech = false
+        var hasPair = false
+        var strongWindow = false
+
+        func chargeGap(until end: Double) -> Bool {
+            guard end > endOfSpeech else { return true }
+            if quietGap && Self.quietPCM(frames, from: endOfSpeech, to: end) { return true }
+            let gap = end - endOfSpeech
+            noise += gap
+            return gap <= 3
+        }
+
+        for window in windows {
+            let likelySpeech = window.confidence >= 0.5
+            if likelySpeech {
+                guard chargeGap(until: window.start) else { return false }
+                hasPair = hasPair || previousWasSpeech
+                strongWindow = strongWindow || window.confidence >= 0.8
+                speech += window.end - max(endOfSpeech, window.start)
+                endOfSpeech = window.end
+                quietGap = true
+            } else if window.confidence > 0.3 {
+                quietGap = false
+            }
+            previousWasSpeech = likelySpeech
+        }
+        guard hasPair || (duration <= 3 && strongWindow) else { return false }
+        return chargeGap(until: duration) && noise <= speech + 3
     }
     public var heardSpeech: Bool { !failed && lastSpeechEnd != nil }
     public var silence: Double { heardSpeech ? max(0, analyzedThrough - max(lastSpeechEnd ?? 0, lastUncertainEnd)) : 0 }

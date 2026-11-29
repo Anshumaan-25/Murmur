@@ -96,14 +96,30 @@ private func classified(_ scores: [Double]) -> SpeechEvidence {
     #expect(try !JSONDecoder().decode(Preferences.self, from: Data(#"{"contextEnabled":false}"#.utf8)).contextEnabled)
 }
 
-@Test func uncertainHoldNeedsCompletedPositiveSpeech() {
-    #expect(!classified([0.2, 0.2]).allowsUncertainShortRelease)
-    #expect(!classified([0.79]).allowsUncertainShortRelease)
-    #expect(classified([0.82]).allowsUncertainShortRelease)
-    #expect(!classified(Array(repeating: 0.82, count: 14)).allowsUncertainShortRelease)
-    var failed = classified([0.95])
-    failed.fail()
-    #expect(!failed.allowsUncertainShortRelease)
+@Test func ordinaryDictationAcceptsSpeechAcrossLongTakesAndQuietPauses() {
+    let soft = Array(repeating: 0.63, count: 120)
+    let pause = Array(repeating: 0.2, count: 20)
+    let take = classified(soft + pause + soft)
+    let count = Int(take.analyzedThrough * AudioTools.rate)
+    #expect(!take.allowsAutomaticDelivery)
+    #expect(take.supportsOrdinaryDictation(frames: AudioTools.frames(Array(repeating: 0, count: count))))
+    #expect(!take.supportsOrdinaryDictation(frames: []))
+    #expect(!take.supportsOrdinaryDictation(frames: AudioTools.frames(Array(repeating: 0.1, count: count))))
+    #expect(classified([0.82]).supportsOrdinaryDictation(frames: []))
+    #expect(!classified([0.2, 0.2]).supportsOrdinaryDictation(frames: []))
+    let noise = Array(repeating: 0.42, count: 240)
+    for scores in [noise, soft + noise, noise + soft, soft + noise + soft] {
+        #expect(!classified(scores).supportsOrdinaryDictation(frames: []))
+    }
+    #expect(!classified([0.41, 0.43]).supportsOrdinaryDictation(frames: []))
+    var partial = SpeechEvidence()
+    partial.observe(start: 0, end: 0.5, confidence: 0.56)
+    partial.observe(start: 0.25, end: 0.75, confidence: 0.58)
+    #expect(!partial.supportsOrdinaryDictation(frames: []))
+    partial.complete()
+    #expect(partial.supportsOrdinaryDictation(frames: []))
+    partial.fail()
+    #expect(!partial.supportsOrdinaryDictation(frames: []))
 }
 
 @Test func punctuationRequiresZeroWordEdits() {

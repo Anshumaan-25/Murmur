@@ -270,7 +270,7 @@ import MurmurCore
             evidence.complete()
             for (held, editing, review, key) in [
                 (true, false, false, "held_soft_speech_can_reach_insertion"),
-                (false, false, true, "toggle_soft_speech_still_requires_review"),
+                (false, false, true, "interrupted_toggle_soft_speech_still_requires_review"),
                 (true, true, true, "held_soft_edit_still_requires_review"),
             ] {
                 let controller = DictationController(ephemeral: true)
@@ -289,21 +289,29 @@ import MurmurCore
             uncertain.complete()
             var failed = uncertain
             failed.fail()
-            for (held, released, enabled, editing, practice, evidence, review, key) in [
-                (true, true, true, false, false, uncertain, true, "opted_in_hold_release_blocks_non_speech"),
-                (true, true, false, false, false, uncertain, true, "default_hold_release_keeps_review"),
-                (true, false, true, false, false, uncertain, true, "held_duration_cap_keeps_review"),
-                (false, false, true, false, false, uncertain, true, "toggle_keeps_review_when_hold_opted_in"),
-                (true, true, true, true, false, uncertain, true, "edit_keeps_review_when_hold_opted_in"),
-                (true, true, true, false, true, uncertain, true, "practice_keeps_review_when_hold_opted_in"),
-                (true, true, true, false, false, failed, true, "failed_analysis_keeps_review_when_hold_opted_in"),
+            var soft = SpeechEvidence()
+            for i in 0..<120 {
+                let start = Double(i) * 0.25
+                soft.observe(start: start, end: start + 0.5, confidence: 0.62)
+            }
+            soft.complete()
+            typealias Stop = DictationController.StopReason
+            for (stop, editing, practice, evidence, review, key) in [
+                (Stop.holdRelease, false, false, uncertain, true, "silent_hold_cannot_insert_a_decoder_guess"),
+                (.holdRelease, false, false, soft, false, "long_lower_confidence_hold_continues_to_delivery"),
+                (.toggle, false, false, soft, false, "lower_confidence_toggle_continues_to_delivery"),
+                (.handsFreeSilence, false, false, soft, false, "lower_confidence_hands_free_continues_to_delivery"),
+                (.limitOrInterruption, false, false, soft, true, "forced_stop_keeps_review"),
+                (.holdRelease, true, false, soft, true, "edit_keeps_review"),
+                (.holdRelease, false, true, soft, true, "practice_keeps_review"),
+                (.holdRelease, false, false, failed, true, "failed_analysis_keeps_review"),
             ] {
                 let controller = DictationController(ephemeral: true)
                 let session = controller.sessions.prepare()
                 _ = controller.sessions.transition(.processing, session: session)
                 let needsReview = controller.reviewIfUncertain(evidence: evidence, raw: "Fixture",
-                    identity: session, application: "fixture", duration: 0.5, frames: [], practice: practice,
-                    editing: editing, held: held, releasedHold: released, pasteUncertainOnHoldRelease: enabled)
+                    identity: session, application: "fixture", duration: evidence.analyzedThrough, frames: [], practice: practice,
+                    editing: editing, held: stop == .holdRelease, stop: stop)
                 results[key] = needsReview == review && controller.sessions.phase == (review ? .idle : .processing)
                 controller.setSuspended(true)
             }
